@@ -9,8 +9,10 @@ from googleapiclient.discovery import build
 from . import __version__
 from .auth import (
     CLIENT_SECRET_FILE,
+    CREDS_FILE,
     SETUP_INSTRUCTIONS,
     load_credentials,
+    run_oauth_flow,
     validate_client_secret,
 )
 from .csv_reader import read_csv
@@ -127,60 +129,87 @@ def send(list_file: Path, template_file: Path, to_column: str, preview: bool):
 
 
 @main.command()
-def setup():
-    """Guided setup: configure your GCP OAuth credential for DraftMachine.
+@click.option(
+    "--no-browser",
+    is_flag=True,
+    help=(
+        "Headless / manual auth mode: prints the OAuth URL and prompts you to paste "
+        "back the redirect URL instead of opening a browser. Use this on servers or "
+        "any machine without a graphical browser."
+    ),
+)
+def setup(no_browser: bool):
+    """Guided setup: configure Gmail OAuth credentials for DraftMachine.
 
-    Creates the ~/.draftmachine/ directory and validates your client_secret.json
-    after you download it from Google Cloud Console.
+    Checks for both the OAuth client secret and a valid token, and runs the
+    full OAuth consent flow if either is missing.
+
+    Use --no-browser on headless machines: it prints an auth URL you can open
+    on any device, then prompts you to paste back the redirect URL.
     """
     from .auth import CONFIG_DIR
 
     click.echo("DraftMachine Setup")
     click.echo("=" * 40)
 
-    # Check if already configured
-    if CLIENT_SECRET_FILE.exists() and validate_client_secret(CLIENT_SECRET_FILE):
-        click.echo(f"✓ Credential already found at {CLIENT_SECRET_FILE}")
-        click.echo("  Run 'draftmachine send' to use it.")
+    # --- Step 1: Check / obtain client_secret.json ---
+    secret_ok = CLIENT_SECRET_FILE.exists() and validate_client_secret(CLIENT_SECRET_FILE)
+
+    if secret_ok:
+        click.echo(f"✓ OAuth client credential found at {CLIENT_SECRET_FILE}")
+    else:
+        click.echo(SETUP_INSTRUCTIONS.format(path=CLIENT_SECRET_FILE))
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        click.echo(f"Waiting for {CLIENT_SECRET_FILE} ...")
+        click.echo("(Place the downloaded JSON file there, then press Enter)")
+        input()
+
+        if not CLIENT_SECRET_FILE.exists():
+            click.echo(
+                f"Error: {CLIENT_SECRET_FILE} not found. "
+                "Please place the file and run 'draftmachine setup' again.",
+                err=True,
+            )
+            sys.exit(1)
+
+        if not validate_client_secret(CLIENT_SECRET_FILE):
+            click.echo(
+                f"Error: {CLIENT_SECRET_FILE} doesn't look like a valid OAuth Desktop App "
+                "credential.\nMake sure you selected 'Desktop app' as the Application type "
+                "in GCP Console.",
+                err=True,
+            )
+            sys.exit(1)
+
+        click.echo(f"✓ OAuth client credential validated.")
+
+    # --- Step 2: Check / obtain creds.json (the OAuth token) ---
+    token_ok = CREDS_FILE.exists()
+
+    if token_ok:
+        click.echo(f"✓ OAuth token found at {CREDS_FILE}")
         click.echo()
-        click.echo("To re-authenticate, delete ~/.draftmachine/creds.json and run again.")
-        return
+        click.echo("Both credentials are in place — you're ready to create drafts.")
+        click.echo()
+        click.echo("To re-authenticate, delete ~/.draftmachine/creds.json and run setup again.")
+    else:
+        click.echo(f"  OAuth token not found at {CREDS_FILE} — running consent flow...")
+        click.echo()
+        if no_browser:
+            click.echo("Manual auth mode (--no-browser). Follow the instructions below.")
+        else:
+            click.echo("Your browser will open for Gmail authorization.")
+        click.echo()
 
-    # Print setup instructions
-    click.echo(SETUP_INSTRUCTIONS.format(path=CLIENT_SECRET_FILE))
+        try:
+            run_oauth_flow(headless=no_browser)
+        except (FileNotFoundError, ValueError) as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
 
-    # Create config dir
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        click.echo()
+        click.echo("✓ OAuth token saved. Setup complete — you're ready to create drafts.")
 
-    # Wait for the user to place the file
-    click.echo(f"Waiting for {CLIENT_SECRET_FILE} ...")
-    click.echo("(Place the downloaded JSON file there, then press Enter)")
-    input()
-
-    if not CLIENT_SECRET_FILE.exists():
-        click.echo(f"Error: {CLIENT_SECRET_FILE} not found. Please place the file and run 'draftmachine setup' again.", err=True)
-        sys.exit(1)
-
-    if not validate_client_secret(CLIENT_SECRET_FILE):
-        click.echo(
-            f"Error: {CLIENT_SECRET_FILE} doesn't look like a valid OAuth Desktop App credential.\n"
-            "Make sure you selected 'Desktop app' as the Application type in GCP Console.",
-            err=True,
-        )
-        sys.exit(1)
-
-    click.echo(f"✓ Credential validated.")
-    click.echo()
-    click.echo("Running OAuth consent flow — your browser will open...")
-
-    try:
-        load_credentials()
-    except FileNotFoundError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-
-    click.echo()
-    click.echo("✓ Setup complete! You're ready to send.")
     click.echo()
     click.echo("Try it:")
     click.echo("  draftmachine send list.csv template.md --preview")
